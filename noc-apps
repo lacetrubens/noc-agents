@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Instalador unificado NOC/SOC PM-PB: zabbix-agent2 + vector + wazuh-agent
 set -uo pipefail
 
 ZABBIX_SERVER="zabbix.app"
@@ -69,8 +68,8 @@ fetch() {
 discover_netbox_vars() {
     [[ -n "${NOC_PROJECT}" ]] && return 0
 
-    if [[ -z "${NETBOX_API_TOKEN}" ]] && [[ -t 0 ]]; then
-        read -r -s -p "Token de leitura do NetBox (Enter para pular): " NETBOX_API_TOKEN
+    if [[ -z "${NETBOX_API_TOKEN}" ]] && [[ -r /dev/tty ]]; then
+        read -r -s -p "Token de leitura do NetBox (Enter para pular): " NETBOX_API_TOKEN < /dev/tty
         echo ""
     fi
     [[ -z "${NETBOX_API_TOKEN}" ]] && { log "NetBox: token nao informado, usando fallback"; return 0; }

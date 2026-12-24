@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
+# Instalador unificado NOC/SOC PM-PB: zabbix-agent2 + vector + wazuh-agent
 set -uo pipefail
+
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=a
+export NEEDRESTART_SUSPEND=1
 
 ZABBIX_SERVER="zabbix.app"
 ZABBIX_MAJOR="7.0"
@@ -256,7 +261,10 @@ install_wazuh() {
                 echo "deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main" > /etc/apt/sources.list.d/wazuh.list
             fi
             apt-get update -qq
-            WAZUH_MANAGER="${WAZUH_MANAGER}" apt-get install -y -qq wazuh-agent >/dev/null 2>&1 \
+            WAZUH_MANAGER="${WAZUH_MANAGER}" \
+            WAZUH_REGISTRATION_SERVER="${WAZUH_MANAGER}" \
+            WAZUH_AGENT_NAME="${AGENT_HOSTNAME}" \
+            apt-get install -y -qq wazuh-agent >/dev/null 2>&1 \
                 || { fail "wazuh-agent: instalacao via apt falhou"; return 1; }
             ;;
         rhel)
@@ -273,7 +281,10 @@ baseurl=https://packages.wazuh.com/4.x/yum/
 protect=1
 EOF
             fi
-            WAZUH_MANAGER="${WAZUH_MANAGER}" "${RPM_MGR}" install -y wazuh-agent >/dev/null 2>&1 \
+            WAZUH_MANAGER="${WAZUH_MANAGER}" \
+            WAZUH_REGISTRATION_SERVER="${WAZUH_MANAGER}" \
+            WAZUH_AGENT_NAME="${AGENT_HOSTNAME}" \
+            "${RPM_MGR}" install -y wazuh-agent >/dev/null 2>&1 \
                 || { fail "wazuh-agent: instalacao via ${RPM_MGR} falhou"; return 1; }
             ;;
         *)
@@ -281,6 +292,12 @@ EOF
             return 0
             ;;
     esac
+
+    if [[ ! -s /var/ossec/etc/client.keys ]]; then
+        log "wazuh-agent: client.keys vazio, tentando enrollment manual via agent-auth"
+        /var/ossec/bin/agent-auth -m "${WAZUH_MANAGER}" -A "${AGENT_HOSTNAME}" >/tmp/wazuh-agent-auth.log 2>&1 \
+            || log "wazuh-agent: agent-auth falhou, ver /tmp/wazuh-agent-auth.log"
+    fi
 
     systemctl daemon-reload
     systemctl enable wazuh-agent >/dev/null 2>&1

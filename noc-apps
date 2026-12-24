@@ -1,43 +1,31 @@
 #!/usr/bin/env bash
-#
-# noc-agents-install.sh
-# - Auto-detecta distro/versao (Debian, Ubuntu, RHEL/CentOS/Rocky/Alma/Oracle).
-#
-# Uso: sudo bash noc-agents-install.sh
-#
-set -uo pipefail   # sem -e: cada bloco de agente trata seus proprios erros
+# Instalador unificado NOC/SOC PM-PB: zabbix-agent2 + vector + wazuh-agent
+set -uo pipefail
 
-# ---------------------------------------------------------------------------
-# Configuracao
-# ---------------------------------------------------------------------------
 ZABBIX_SERVER="zabbix.app"
 ZABBIX_MAJOR="7.0"
 HOST_METADATA="LinuxServer"
 
 WAZUH_MANAGER="wazuh.app"
 
-VECTOR_REPO_URL="https://repo.zabbix.com/zabbix-tools/debian-ubuntu"
-VECTOR_REPO_KEYRING="/usr/share/keyrings/zabbix.gpg"
+VECTOR_INSTALL_URL="https://raw.githubusercontent.com/lacetrubens/vector/refs/heads/main/vector_install"
+NOC_PROJECT="${NOC_PROJECT:-}"
+NOC_ENV="${NOC_ENV:-prod}"
+NOC_PROFILES="${NOC_PROFILES:-}"
+NOC_SOURCES="${NOC_SOURCES:-}"
 
-SUMMARY=()   # guarda o resultado final de cada agente para o relatorio
+NETBOX_URL="https://netbox.apps.pm.pb.gov.br"
+NETBOX_API_TOKEN="${NETBOX_API_TOKEN:-}"
+NETBOX_NOISE_TAGS="DINTEL PROD STAGE HD"
 
+SUMMARY=()
 log()  { echo "[$(date '+%H:%M:%S')] $*"; }
 ok()   { SUMMARY+=("OK    - $1"); log "OK: $1"; }
 skip() { SUMMARY+=("SKIP  - $1"); log "SKIP: $1"; }
 fail() { SUMMARY+=("FALHA - $1"); log "FALHA: $1"; }
 
-if [[ "${EUID}" -ne 0 ]]; then
-    echo "ERRO: execute como root (sudo)." >&2
-    exit 1
-fi
-
-# ---------------------------------------------------------------------------
-# Deteccao de distro/versao
-# ---------------------------------------------------------------------------
-if [[ ! -r /etc/os-release ]]; then
-    echo "ERRO: /etc/os-release nao encontrado - nao foi possivel detectar a distro." >&2
-    exit 1
-fi
+[[ "${EUID}" -eq 0 ]] || { echo "ERRO: execute como root (sudo)." >&2; exit 1; }
+[[ -r /etc/os-release ]] || { echo "ERRO: /etc/os-release nao encontrado." >&2; exit 1; }
 # shellcheck disable=SC1091
 source /etc/os-release
 
@@ -46,53 +34,91 @@ DISTRO_VERSION="${VERSION_ID:-}"
 DISTRO_MAJOR="${DISTRO_VERSION%%.*}"
 DISTRO_CODENAME="${VERSION_CODENAME:-}"
 
-FAMILY=""
 case "${DISTRO_ID}" in
     debian|ubuntu) FAMILY="debian" ;;
     rhel|centos|rocky|almalinux|ol) FAMILY="rhel" ;;
     *) FAMILY="unknown" ;;
 esac
 
-if command -v dnf >/dev/null 2>&1; then
-    RPM_MGR="dnf"
-elif command -v yum >/dev/null 2>&1; then
-    RPM_MGR="yum"
-else
-    RPM_MGR=""
+if command -v dnf >/dev/null 2>&1; then RPM_MGR="dnf"
+elif command -v yum >/dev/null 2>&1; then RPM_MGR="yum"
+else RPM_MGR=""
 fi
 
 AGENT_HOSTNAME="$(hostname)"
 
 echo "=========================================================="
-echo "Distro detectada : ${PRETTY_NAME:-$DISTRO_ID $DISTRO_VERSION}"
-echo "Familia          : ${FAMILY}"
-echo "Hostname         : ${AGENT_HOSTNAME}"
+echo "Distro    : ${PRETTY_NAME:-$DISTRO_ID $DISTRO_VERSION}"
+echo "Familia   : ${FAMILY}"
+echo "Hostname  : ${AGENT_HOSTNAME}"
 echo "=========================================================="
 
-# ---------------------------------------------------------------------------
-# Preflight: confere se os nomes internos resolvem via DNS nesta VM.
-# Apenas avisa - nao bloqueia a instalacao (a resolucao pode ficar OK so
-# depois, ou o agente pode reconectar quando o DNS normalizar).
-# ---------------------------------------------------------------------------
 for name in "${ZABBIX_SERVER}" "${WAZUH_MANAGER}" "vector.app"; do
-    if ! getent hosts "${name}" >/dev/null 2>&1; then
-        echo "AVISO: '${name}' nao resolveu via DNS nesta VM. Verifique /etc/resolv.conf antes de prosseguir."
-    fi
+    getent hosts "${name}" >/dev/null 2>&1 || echo "AVISO: '${name}' nao resolveu via DNS nesta VM."
 done
 
-# ---------------------------------------------------------------------------
-# Helper: baixa um arquivo (wget ou curl, o que existir)
-# ---------------------------------------------------------------------------
-fetch() {  # fetch <url> <destino>
-    if command -v wget >/dev/null 2>&1; then
-        wget -q -O "$2" "$1"
-    else
-        curl -fsSL -o "$2" "$1"
+fetch() {
+    if command -v wget >/dev/null 2>&1; then wget -q -O "$2" "$1"
+    else curl -fsSL -o "$2" "$1"
     fi
 }
 
 # ===========================================================================
-# 1) ZABBIX-AGENT2
+# auto-descoberta de NOC_PROJECT/NOC_ENV via NetBox (opcional)
+# ===========================================================================
+discover_netbox_vars() {
+    [[ -n "${NOC_PROJECT}" ]] && return 0
+
+    if [[ -z "${NETBOX_API_TOKEN}" ]] && [[ -t 0 ]]; then
+        read -r -s -p "Token de leitura do NetBox (Enter para pular): " NETBOX_API_TOKEN
+        echo ""
+    fi
+    [[ -z "${NETBOX_API_TOKEN}" ]] && { log "NetBox: token nao informado, usando fallback"; return 0; }
+
+    local resp
+    resp="$(curl -fsS --max-time 5 -H "Authorization: Bearer ${NETBOX_API_TOKEN}" \
+        "${NETBOX_URL}/api/virtualization/virtual-machines/?name=${AGENT_HOSTNAME%%.*}&fields=name,comments" 2>/dev/null)"
+    [[ -z "${resp}" ]] && { log "NetBox: consulta falhou, usando fallback"; return 0; }
+
+    local comments
+    if command -v jq >/dev/null 2>&1; then
+        comments="$(echo "${resp}" | jq -r '.results[0].comments // empty')"
+    elif command -v python3 >/dev/null 2>&1; then
+        comments="$(echo "${resp}" | python3 -c 'import json,sys
+d=json.load(sys.stdin)
+r=d.get("results") or []
+print((r[0].get("comments") or "") if r else "")' 2>/dev/null)"
+    else
+        log "NetBox: jq/python3 ausentes, usando fallback"
+        return 0
+    fi
+    [[ -z "${comments}" ]] && { log "NetBox: VM sem comments/tags, usando fallback"; return 0; }
+
+    local tags; tags="$(echo "${comments}" | grep -oP 'tags\s+\K[A-Za-z0-9;_-]+' | tr '[:lower:]' '[:upper:]')"
+    [[ -z "${tags}" ]] && { log "NetBox: comments sem campo 'tags', usando fallback"; return 0; }
+
+    [[ ";${tags};" == *";STAGE;"* ]] && NOC_ENV="stage"
+
+    local tag project=""
+    IFS=';' read -ra taglist <<< "${tags}"
+    for tag in "${taglist[@]}"; do
+        case " ${NETBOX_NOISE_TAGS} " in
+            *" ${tag} "*) continue ;;
+        esac
+        project="${tag,,}"
+        break
+    done
+
+    if [[ -n "${project}" ]]; then
+        NOC_PROJECT="${project}"
+        log "NetBox: NOC_PROJECT='${NOC_PROJECT}' NOC_ENV='${NOC_ENV}' (via tags)"
+    else
+        log "NetBox: apenas tags genericas (${tags}), usando fallback de hostname"
+    fi
+}
+
+# ===========================================================================
+# zabbix-agent2
 # ===========================================================================
 install_zabbix() {
     if systemctl is-active --quiet zabbix-agent2 2>/dev/null; then
@@ -101,7 +127,6 @@ install_zabbix() {
     fi
 
     local pkg_url="" pkg_file=""
-
     case "${FAMILY}" in
         debian)
             case "${DISTRO_ID}" in
@@ -133,9 +158,7 @@ install_zabbix() {
             pkg_file="zabbix-release-latest.rpm"
             ;;
         *)
-            fail "zabbix-agent2: distro '${DISTRO_ID}' nao suportada"
-            return 1
-            ;;
+            fail "zabbix-agent2: distro '${DISTRO_ID}' nao suportada"; return 1 ;;
     esac
 
     local tmpdir; tmpdir="$(mktemp -d)"
@@ -146,27 +169,18 @@ install_zabbix() {
 
     case "${FAMILY}" in
         debian)
-            dpkg -i "${tmpdir}/${pkg_file}" >/dev/null \
-                && apt-get update -qq \
-                && apt-get install -y -qq zabbix-agent2 >/dev/null
+            dpkg -i "${tmpdir}/${pkg_file}" >/dev/null && apt-get update -qq && apt-get install -y -qq zabbix-agent2 >/dev/null
             ;;
         rhel)
-            "${RPM_MGR}" install -y "${tmpdir}/${pkg_file}" >/dev/null \
-                && "${RPM_MGR}" clean all >/dev/null \
-                && "${RPM_MGR}" install -y zabbix-agent2 >/dev/null
+            "${RPM_MGR}" install -y "${tmpdir}/${pkg_file}" >/dev/null && "${RPM_MGR}" clean all >/dev/null && "${RPM_MGR}" install -y zabbix-agent2 >/dev/null
             ;;
     esac
     local install_rc=$?
     rm -rf "${tmpdir}"
-
-    if [[ ${install_rc} -ne 0 ]]; then
-        fail "zabbix-agent2: instalacao do pacote falhou"
-        return 1
-    fi
+    [[ ${install_rc} -ne 0 ]] && { fail "zabbix-agent2: instalacao do pacote falhou"; return 1; }
 
     local conf="/etc/zabbix/zabbix_agent2.conf"
     [[ -f "${conf}" ]] && cp "${conf}" "${conf}.bak.$(date +%Y%m%d%H%M%S)"
-
     mkdir -p /etc/zabbix/zabbix_agent2.d
     cat > "${conf}" << EOF
 PidFile=/var/run/zabbix/zabbix_agent2.pid
@@ -188,66 +202,41 @@ EOF
     if systemctl is-active --quiet zabbix-agent2; then
         ok "zabbix-agent2 instalado e ativo (Server=${ZABBIX_SERVER})"
     else
-        fail "zabbix-agent2: servico nao ficou ativo apos a instalacao"
-        return 1
+        fail "zabbix-agent2: servico nao ficou ativo apos a instalacao"; return 1
     fi
 }
 
 # ===========================================================================
-# 2) VECTOR
+# vector (instalador oficial do repo lacetrubens/vector)
 # ===========================================================================
 install_vector() {
-    if systemctl is-active --quiet vector 2>/dev/null; then
+    if command -v vector >/dev/null 2>&1 && systemctl is-active --quiet vector 2>/dev/null; then
         skip "vector ja instalado e ativo"
         return 0
     fi
 
-    if [[ "${FAMILY}" != "debian" ]]; then
-        skip "vector: sem pacote disponivel no repositorio interno para esta familia de distro (${DISTRO_ID}) - instale manualmente se necessario"
+    if [[ "${FAMILY}" == "unknown" ]]; then
+        skip "vector: distro '${DISTRO_ID}' nao suportada pelo instalador"
         return 0
     fi
 
-    if [[ -z "${DISTRO_CODENAME}" ]]; then
-        skip "vector: nao foi possivel determinar o codename da distro (VERSION_CODENAME vazio)"
-        return 0
+    if [[ -z "${NOC_PROJECT}" ]]; then
+        NOC_PROJECT="${AGENT_HOSTNAME%%.*}"
+        log "vector: NOC_PROJECT nao definido, usando '${NOC_PROJECT}'"
     fi
 
-    local repo_file="/etc/apt/sources.list.d/zabbix-tools.sources"
-    if [[ ! -f "${repo_file}" ]]; then
-        cat > "${repo_file}" << EOF
-Types: deb
-URIs: ${VECTOR_REPO_URL}
-Suites: ${DISTRO_CODENAME}
-Components: main
-Signed-By: ${VECTOR_REPO_KEYRING}
-Architectures: all
-EOF
-    fi
-
-    if [[ ! -f "${VECTOR_REPO_KEYRING}" ]]; then
-        skip "vector: keyring ${VECTOR_REPO_KEYRING} nao encontrado neste host (normalmente ja vem da config do zabbix-agent2) - pulei a instalacao"
-        return 0
-    fi
-
-    apt-get update -qq
-    if ! apt-get install -y -qq vector >/dev/null 2>&1; then
-        skip "vector: pacote nao disponivel para '${DISTRO_CODENAME}' no repositorio interno - pulei a instalacao, nao bloqueia os demais agentes"
-        return 0
-    fi
-
-    systemctl enable vector >/dev/null 2>&1
-    systemctl restart vector
-
-    if systemctl is-active --quiet vector; then
-        ok "vector instalado e ativo (config padrao em /etc/vector/)"
+    if NOC_PROJECT="${NOC_PROJECT}" NOC_ENV="${NOC_ENV}" NOC_HOSTNAME="${AGENT_HOSTNAME}" \
+       NOC_PROFILES="${NOC_PROFILES}" NOC_SOURCES="${NOC_SOURCES}" \
+       bash -c "curl -fsSL '${VECTOR_INSTALL_URL}' | sh" >/tmp/vector-install.log 2>&1; then
+        ok "vector instalado e ativo (project=${NOC_PROJECT} env=${NOC_ENV})"
     else
-        fail "vector: servico nao ficou ativo apos a instalacao"
+        fail "vector: instalacao falhou, ver /tmp/vector-install.log"
         return 1
     fi
 }
 
 # ===========================================================================
-# 3) WAZUH-AGENT
+# wazuh-agent
 # ===========================================================================
 install_wazuh() {
     if systemctl is-active --quiet wazuh-agent 2>/dev/null; then
@@ -260,20 +249,16 @@ install_wazuh() {
             if [[ ! -f /etc/apt/sources.list.d/wazuh.list ]]; then
                 mkdir -p /usr/share/keyrings
                 if ! fetch "https://packages.wazuh.com/key/GPG-KEY-WAZUH" "/tmp/GPG-KEY-WAZUH"; then
-                    fail "wazuh-agent: nao foi possivel baixar a chave GPG"
-                    return 1
+                    fail "wazuh-agent: nao foi possivel baixar a chave GPG"; return 1
                 fi
                 gpg --no-default-keyring --keyring "gnupg-ring:/usr/share/keyrings/wazuh.gpg" --import /tmp/GPG-KEY-WAZUH 2>/dev/null
                 chmod 644 /usr/share/keyrings/wazuh.gpg
                 rm -f /tmp/GPG-KEY-WAZUH
-                echo "deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main" \
-                    > /etc/apt/sources.list.d/wazuh.list
+                echo "deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main" > /etc/apt/sources.list.d/wazuh.list
             fi
             apt-get update -qq
-            if ! WAZUH_MANAGER="${WAZUH_MANAGER}" apt-get install -y -qq wazuh-agent >/dev/null 2>&1; then
-                fail "wazuh-agent: instalacao via apt falhou"
-                return 1
-            fi
+            WAZUH_MANAGER="${WAZUH_MANAGER}" apt-get install -y -qq wazuh-agent >/dev/null 2>&1 \
+                || { fail "wazuh-agent: instalacao via apt falhou"; return 1; }
             ;;
         rhel)
             [[ -z "${RPM_MGR}" ]] && { fail "wazuh-agent: nenhum gerenciador dnf/yum encontrado"; return 1; }
@@ -289,10 +274,8 @@ baseurl=https://packages.wazuh.com/4.x/yum/
 protect=1
 EOF
             fi
-            if ! WAZUH_MANAGER="${WAZUH_MANAGER}" "${RPM_MGR}" install -y wazuh-agent >/dev/null 2>&1; then
-                fail "wazuh-agent: instalacao via ${RPM_MGR} falhou"
-                return 1
-            fi
+            WAZUH_MANAGER="${WAZUH_MANAGER}" "${RPM_MGR}" install -y wazuh-agent >/dev/null 2>&1 \
+                || { fail "wazuh-agent: instalacao via ${RPM_MGR} falhou"; return 1; }
             ;;
         *)
             skip "wazuh-agent: distro '${DISTRO_ID}' nao suportada"
@@ -307,14 +290,12 @@ EOF
     if systemctl is-active --quiet wazuh-agent; then
         ok "wazuh-agent instalado e ativo (manager=${WAZUH_MANAGER})"
     else
-        fail "wazuh-agent: servico nao ficou ativo apos a instalacao"
-        return 1
+        fail "wazuh-agent: servico nao ficou ativo apos a instalacao"; return 1
     fi
 }
 
-# ---------------------------------------------------------------------------
-# Execucao: cada agente roda isolado - erro em 1 nao impede os demais
-# ---------------------------------------------------------------------------
+discover_netbox_vars
+
 echo ""; echo "--- 1/3 zabbix-agent2 ---"
 install_zabbix || true
 
